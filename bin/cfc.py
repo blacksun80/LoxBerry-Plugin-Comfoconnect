@@ -27,13 +27,38 @@ import logging
 interval = {}
 
 # In die PUSH-Mindestpause gefallene Werte (pdid -> letzter Wert), von
-# nachreichen_loop() nach Ablauf der Pause gesendet. Nicht verwerfen: Nach der
-# Anmeldung folgt der echte Wert Sekundenbruchteile auf eine Platzhalter-0.
+# nachreichen_loop() nach Ablauf der Pause gesendet. Nicht verwerfen: Bleibt der
+# Wert danach stehen, meldet die Anlage ihn nicht noch einmal, und in MQTT stuende
+# dauerhaft der vorletzte Wert.
 ausstehend = {}
 
-# Schuetzt interval und ausstehend: callback_sensor() laeuft im Nachrichten-Thread,
-# nachreichen_loop() in einem eigenen.
+# Zuletzt erfolgreich an MQTT gegebener Wert je Sensor mit PUSH (pdid -> Wert).
+# Ein Wert, der dort schon steht, wird nicht noch einmal gesendet - etwa wenn eine
+# Temperatur innerhalb der Pause von 21.5 auf 21.6 und zurueck auf 21.5 pendelt.
+zuletzt_gesendet = {}
+
+# Schuetzt interval, ausstehend und zuletzt_gesendet: callback_sensor() laeuft im
+# Nachrichten-Thread, nachreichen_loop() in einem eigenen.
 sende_lock = threading.Lock()
+
+# Von on_connect() gesetzt, von nachreichen_loop() abgearbeitet: Nach jeder
+# (Wieder-)Verbindung mit dem Broker alle bekannten Sensorwerte erneut senden.
+# Grund: "Gateway neu starten" in LoxBerry startet bei lokalem Broker auch
+# Mosquitto neu. Danach kannte das MQTT Gateway nachweislich nur noch 9 von 67
+# ComfoConnect-Werten - traege Werte fehlten bis zu ihrer naechsten Aenderung.
+# Retain allein reicht nicht: Mosquitto schreibt retained Werte auf dem LoxBerry
+# nur einmal taeglich weg (autosave_interval 86400), nach einem Absturz waeren
+# sie verloren.
+alles_neu_senden = threading.Event()
+
+# Abgewaehlte Sensoren einmal je Programmlauf im Broker loeschen (leere retained
+# Nachricht). Sonst stuende ihr letzter Wert fuer immer dort - die Auswahl
+# wirkt erst beim Start, also genuegt einmal je Lauf.
+abgewaehlte_geloescht = False
+
+# Beim ERSTEN Verbindungsaufbau nichts neu senden: Was in letzte_werte steht, ist
+# gerade erst ganz normal veroeffentlicht worden - es kaeme doppelt.
+erste_broker_verbindung = True
 
 # Anzahl der Sensoren, die auf DIESER Anlage ueberhaupt registriert werden sollen.
 # Nicht einfach len(sensor_data): Sensoren fuer nicht angeschlossenes Zubehoer (siehe
@@ -167,6 +192,11 @@ def on_connect(client, userdata, flags, rc):
     away_remaining_published = None
 
     client.publish(mqtt_topic + "Status", payload="Online", qos=0, retain=True)
+
+    # Sensorwerte neu senden - nicht hier, sondern im Nachreich-Thread: Dieser
+    # Rueckruf laeuft im Netzwerk-Thread von paho und soll sende_lock nicht nehmen.
+    if rc == 0:
+        alles_neu_senden.set()
 
     _abonniere(client, "FAN_MODE")
     _abonniere(client, "FAN_MODE_AWAY")
@@ -1114,7 +1144,9 @@ def on_log(client, userdata, level, buf):
 def callback_sensor(var, value):
     # Jeder eintreffende Wert wird veroeffentlicht, auch waehrend der Anmeldung -
     # bei Sensoren mit PUSH hoechstens einmal je Pause, der letzte Wert wird
-    # nachgereicht. Der erste Wert nach der Anmeldung kann eine Platzhalter-0 sein.
+    # nachgereicht, ein unveraenderter gar nicht erst gesendet. Die Platzhalter-0,
+    # die die LAN C direkt nach jeder Anmeldung schickt, kommt hier nicht an - die
+    # faengt _handle_rpdo_notification() in der Bibliothek ab.
     if (var == 81 or var == 82 or var == 86 or var == 87):
         value=int(to_little(value), base=16)
         if value == 4294967295:
@@ -1132,16 +1164,20 @@ def callback_sensor(var, value):
     # Senden an den MQTT Broker hoechstens einmal je PUSH Zeit, parametriert in mqtt_data.py.
     if 'PUSH' in sensor_data[var]:
         with sende_lock:
+            if var in zuletzt_gesendet and zuletzt_gesendet[var] == value:
+                # Steht schon so in MQTT. Ein gemerkter Zwischenwert ist damit
+                # ueberholt und darf nicht mehr nachgereicht werden.
+                ausstehend.pop(var, None)
             # .get() mit Vorgabewert: beim allerersten Wert eines Sensors gibt es noch
             # keinen Eintrag, und 0 bedeutet "darf sofort gesendet werden".
-            if (time.time() > interval.get(var, 0)):
+            elif (time.time() > interval.get(var, 0)):
                 ausstehend.pop(var, None)
                 push_senden(var, value)
             else:
                 ausstehend[var] = value
     else:
-        (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0)
-        
+        (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0, retain=True)
+
         if (rc == 0):
             _LOGGER.info("Erfolgreich published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value))
             _LOGGER.debug("to MQTT %s = %s" % (mqtt_topic + sensor_data[var]['NAME'], value))
@@ -1154,11 +1190,17 @@ def push_senden(var, value, nachgereicht=False):
 
     Nur unter sende_lock aufrufen.
     """
-    (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0)
+    # retain: Ein neu verbundener Empfaenger (etwa das MQTT Gateway nach einem
+    # Neustart) bekommt den aktuellen Stand sofort, nicht erst bei der naechsten
+    # Aenderung - bei Filtertagen oder Energiezaehlern koennen das Stunden sein.
+    (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0, retain=True)
     interval[var] = time.time() + sensor_data[var]['PUSH']
     zusatz = ", nachgereicht" if nachgereicht else ""
 
     if (rc == 0):
+        # Nur bei Erfolg merken: Ging das Senden schief, soll derselbe Wert beim
+        # naechsten Mal nicht als "steht schon da" uebersprungen werden.
+        zuletzt_gesendet[var] = value
         _LOGGER.info("Erfolgreich published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value) + ", PUSH: " + str(sensor_data[var]['PUSH']) + " sek." + zusatz)
         _LOGGER.debug("to MQTT %s = %s" % (mqtt_topic + sensor_data[var]['NAME'], value))
     else:
@@ -1166,8 +1208,21 @@ def push_senden(var, value, nachgereicht=False):
 
 
 def nachreichen_loop():
-    """Sendet gemerkte Werte, sobald ihre PUSH-Mindestpause abgelaufen ist."""
+    """Sendet gemerkte Werte, sobald ihre PUSH-Mindestpause abgelaufen ist.
+
+    Gibt ausserdem zurueckgehaltene Platzhalter-Nullen frei, auf die kein echter
+    Wert mehr gefolgt ist (siehe platzhalter_pruefen() in der Bibliothek).
+    """
     while True:
+        # Ausserhalb von sende_lock: platzhalter_pruefen() ruft callback_sensor()
+        # auf, und das nimmt sende_lock selbst.
+        try:
+            cc = globals().get('comfoconnect')
+            if cc:
+                cc.platzhalter_pruefen()
+        except Exception as e:
+            _LOGGER.error("Freigabe zurückgehaltener Platzhalter fehlgeschlagen: " + fehlertext(e))
+
         try:
             jetzt = time.time()
             with sende_lock:
@@ -1175,7 +1230,53 @@ def nachreichen_loop():
                     push_senden(var, ausstehend.pop(var), nachgereicht=True)
         except Exception as e:
             _LOGGER.error("Nachreichen von Sensorwerten fehlgeschlagen: " + fehlertext(e))
+
+        try:
+            if alles_neu_senden.is_set() and mqtt_connected:
+                alles_neu_senden.clear()
+                alle_werte_neu_senden()
+        except Exception as e:
+            _LOGGER.error("Erneutes Senden aller Sensorwerte fehlgeschlagen: " + fehlertext(e))
         time.sleep(0.5)
+
+
+def alle_werte_neu_senden():
+    """Sendet nach einer Wiederverbindung mit dem Broker alle bekannten Werte.
+
+    Siehe alles_neu_senden. Beim ersten Verbindungsaufbau werden nur die
+    abgewaehlten Sensoren im Broker geloescht.
+    """
+    global abgewaehlte_geloescht, erste_broker_verbindung
+
+    if not abgewaehlte_geloescht:
+        for pdid in sorted(sensoren_aus):
+            if pdid in sensor_data:
+                # Leere retained Nachricht = Wert im Broker loeschen.
+                client.publish(mqtt_topic + sensor_data[pdid]['NAME'], payload=None, qos=0, retain=True)
+        abgewaehlte_geloescht = True
+        if sensoren_aus:
+            _LOGGER.info("%d abgewählte Sensoren im Broker gelöscht." % len(sensoren_aus))
+
+    if erste_broker_verbindung:
+        erste_broker_verbindung = False
+        return
+
+    anzahl = 0
+    with sende_lock:
+        for var, (value, _zeit) in list(letzte_werte.items()):
+            (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0, retain=True)
+            if rc != 0:
+                _LOGGER.error("Erneutes Senden fehlgeschlagen, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'])
+                continue
+            anzahl += 1
+            if 'PUSH' in sensor_data[var]:
+                # Gilt als gesendet: Ein gemerkter Zwischenwert ist ueberholt, und
+                # die Pause beginnt neu.
+                zuletzt_gesendet[var] = value
+                ausstehend.pop(var, None)
+                interval[var] = time.time() + sensor_data[var]['PUSH']
+    if anzahl:
+        _LOGGER.info("Verbindung zum Broker steht wieder - %d Sensorwerte erneut gesendet." % anzahl)
 
 
 def write_status_loop():

@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 *.pyo
+
+# Projektnotizen fuer Claude liegen zentral unter
+# Documents\claude\Claude_Gedaechtnis\LoxBerry-Plugin-Comfoconnect\ - nicht im Repo.
+CLAUDE.md

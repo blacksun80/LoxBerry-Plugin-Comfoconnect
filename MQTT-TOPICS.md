@@ -158,6 +158,22 @@ Diese Topics veröffentlicht das Plugin, sobald die Anlage einen neuen Wert
 schickt. Die Anlage sendet von sich aus bei jeder Änderung, es wird nicht
 gepollt. Bei einigen Werten ist zusätzlich eine Mindestpause hinterlegt
 (Spalte „Pause"), damit schnell schwankende Werte den Broker nicht fluten.
+Ändert sich ein solcher Wert während der Pause, wird der neueste Stand nach
+Ablauf der Pause nachgereicht. Ein Wert, der schon so in MQTT steht, wird nicht
+noch einmal gesendet.
+
+Direkt nach dem Start und nach jedem Wiederverbinden schickt die LAN C für jeden
+Sensor zunächst eine 0 und den echten Wert erst Sekundenbruchteile später. Diese
+erste 0 wird nicht veröffentlicht. Kommt binnen einer Sekunde nichts nach, gilt
+die 0 als echter Wert und wird doch gesendet.
+
+Alle Sensorwerte sind **retained**. Ein neu verbundener Client, etwa das MQTT
+Gateway nach einem Neustart, bekommt sofort den aktuellen Stand und muss nicht
+auf die nächste Änderung warten. Verbindet sich das Plugin neu mit dem Broker,
+sendet es zusätzlich alle bekannten Werte noch einmal. Ob die Werte aktuell sind,
+zeigt `Status`: Bei `Offline` läuft das Plugin nicht, und die Werte sind die
+zuletzt bekannten. In der Sensorliste abgewählte Sensoren werden beim Start im
+Broker gelöscht.
 
 ### Betriebszustand
 

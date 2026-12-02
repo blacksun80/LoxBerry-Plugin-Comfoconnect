@@ -144,6 +144,14 @@ class ComfoConnect(object):
     """
     callback_alarm = None
 
+    # Platzhalter-Behandlung (siehe __init__). Gemessen kam der echte Wert spaetestens
+    # 0,386 s nach der Null; eine Sekunde laesst reichlich Luft. Folgt bis dahin
+    # nichts, ist die 0 vermutlich der echte Wert und wird doch weitergereicht.
+    PLATZHALTER_WARTEZEIT = 1.0
+    # Kommt nach einer Anmeldung ueberhaupt keine Notification, verfaellt die
+    # Erwartung - sonst wuerde eine viel spaetere echte 0 noch als Platzhalter gelten.
+    PLATZHALTER_VERFALL = 5.0
+
     def __init__(self, bridge: Bridge, local_uuid=DEFAULT_LOCAL_UUID, local_devicename=DEFAULT_LOCAL_DEVICENAME,
                  pin=DEFAULT_PIN):
         self._bridge = bridge
@@ -176,6 +184,28 @@ class ComfoConnect(object):
         # (eine Arbeitsliste fuer den Wiederaufbau) taugt das als Zaehler fuer
         # "X Sensoren aktiv".
         self.sensors_confirmed = set()
+
+        # Platzhalter-Behandlung nach der Anmeldung eines Sensors.
+        #
+        # Die LAN C beantwortet jede Anmeldung (CnRpdoRequest) mit der Bestaetigung
+        # und schickt in derselben Millisekunde eine Notification, die nur aus
+        # Null-Bytes besteht - der echte Wert folgt 0,2 bis 0,4 s spaeter. Belegt an
+        # einem Debug-Log mit 59 Sensoren (GitHub-Issue #27); dieselbe Null steht auch
+        # als Beispiel in PROTOCOL.md. Warum die LAN C das tut, ist unbekannt.
+        # Weitergereicht stuende diese 0 in MQTT, und wegen der PUSH-Pause wuerde der
+        # echte Wert erst Sekunden spaeter nachgereicht.
+        #
+        # _platzhalter_erwartet: pdid -> Zeitpunkt der Anmeldung. Die erste
+        #     Notification danach wird geprueft.
+        # _platzhalter_gehalten: pdid -> (Wert, Zeitpunkt). Zurueckgehaltene Null,
+        #     die verfaellt, sobald der echte Wert kommt, und nach
+        #     PLATZHALTER_WARTEZEIT doch weitergereicht wird.
+        #
+        # Beide werden vom Nachrichten-Thread (_handle_rpdo_notification) und vom
+        # Nachreich-Thread in cfc.py (platzhalter_pruefen) benutzt.
+        self._platzhalter_lock = threading.Lock()
+        self._platzhalter_erwartet = {}
+        self._platzhalter_gehalten = {}
 
         # True, solange ein laufender Verbindungsausfall bereits gemeldet und gezaehlt
         # ist. Verhindert, dass jeder Wiederholversuch als eigener Abbruch zaehlt -
@@ -307,6 +337,15 @@ class ComfoConnect(object):
             sensor_type = RPDO_TYPE_MAP.get(sensor_id)
         if sensor_type is None:
             raise Exception("Registering sensor %d with unknown type" % sensor_id)
+
+        # VOR dem Absenden: Die Platzhalter-Null kommt in derselben Millisekunde wie
+        # die Bestaetigung und wird im Nachrichten-Thread verarbeitet, womoeglich noch
+        # bevor cmd_rpdo_request() hier zurueckkehrt. Scheitert die Anmeldung unten,
+        # bleibt der Eintrag liegen und verfaellt nach PLATZHALTER_VERFALL - fuer einen
+        # nicht angemeldeten Sensor kommt ohnehin keine Notification.
+        with self._platzhalter_lock:
+            self._platzhalter_erwartet[sensor_id] = time.time()
+            self._platzhalter_gehalten.pop(sensor_id, None)
 
         try:
             reply = self.cmd_rpdo_request(sensor_id, sensor_type)
@@ -934,8 +973,56 @@ class ComfoConnect(object):
         # Update local state
         # self.sensors[message.msg.pdid] = val
 
+        # Platzhalter nach der Anmeldung (siehe __init__): Die erste Notification nach
+        # einer Anmeldung zurueckhalten, wenn sie nur aus Null-Bytes besteht. Jede
+        # weitere Notification dieses Sensors geht sofort durch und laesst die
+        # zurueckgehaltene Null verfallen - auch wenn der echte Wert selbst 0 ist.
+        pdid = message.msg.pdid
+        jetzt = time.time()
+        with self._platzhalter_lock:
+            if self._platzhalter_gehalten.pop(pdid, None) is not None:
+                _LOGGER.debug("Sensor %d: echter Wert nach Platzhalter-Null eingetroffen." % pdid)
+            else:
+                angemeldet = self._platzhalter_erwartet.pop(pdid, None)
+                if (angemeldet is not None
+                        and jetzt - angemeldet <= self.PLATZHALTER_VERFALL
+                        and not any(message.msg.data)):
+                    self._platzhalter_gehalten[pdid] = (val, jetzt)
+                    _LOGGER.debug("Sensor %d: Platzhalter-Null nach der Anmeldung zurückgehalten." % pdid)
+                    return
+
+        self._sensor_weitergeben(pdid, val)
+
+    def platzhalter_pruefen(self):
+        """Gibt zurueckgehaltene Platzhalter-Nullen frei, auf die nichts mehr folgte.
+
+        Wird von cfc.py zyklisch aufgerufen (nachreichen_loop). Folgt einer Null
+        binnen PLATZHALTER_WARTEZEIT kein echter Wert, ist sie vermutlich selbst der
+        echte Wert - verloren gehen darf sie dann nicht. Raeumt ausserdem
+        Erwartungen ab, auf die nach PLATZHALTER_VERFALL gar nichts kam.
+        """
+        jetzt = time.time()
+        freigeben = []
+        with self._platzhalter_lock:
+            for pdid, (val, seit) in list(self._platzhalter_gehalten.items()):
+                if jetzt - seit > self.PLATZHALTER_WARTEZEIT:
+                    del self._platzhalter_gehalten[pdid]
+                    freigeben.append((pdid, val))
+            for pdid, angemeldet in list(self._platzhalter_erwartet.items()):
+                if jetzt - angemeldet > self.PLATZHALTER_VERFALL:
+                    del self._platzhalter_erwartet[pdid]
+
+        # Ausserhalb des Locks weiterreichen: Der Rueckruf kann dauern (MQTT).
+        for pdid, val in freigeben:
+            _LOGGER.debug("Sensor %d: kein Wert nach der Platzhalter-Null, die 0 wird weitergereicht." % pdid)
+            self._sensor_weitergeben(pdid, val)
+
+    def _sensor_weitergeben(self, pdid, val):
+        """Reicht einen Sensorwert an den Rueckruf weiter, ohne Ausnahmen durchzulassen."""
+
         if self.callback_sensor:
-            # Abgesichert, weil dieser Aufruf im NACHRICHTEN-THREAD laeuft: Wirft der
+            # Abgesichert, weil dieser Aufruf im NACHRICHTEN-THREAD laeuft (bzw. bei
+            # freigegebenen Platzhaltern im Nachreich-Thread von cfc.py): Wirft der
             # Rueckruf, stirbt der Thread - und damit kommen keine Sensordaten mehr an
             # und es geht kein Keepalive mehr raus, obwohl der Prozess weiterlaeuft
             # und nach aussen gesund aussieht. Genau diese Art von Ausfall haben wir
@@ -945,11 +1032,11 @@ class ComfoConnect(object):
             # kosten. Der Fehler wird protokolliert (und loest damit auch einen
             # Log-Snapshot aus), die Schleife laeuft weiter.
             try:
-                self.callback_sensor(message.msg.pdid, val)
+                self.callback_sensor(pdid, val)
             except Exception as e:
                 _LOGGER.error("Verarbeitung des Sensorwerts pdid %s fehlgeschlagen (%s: %s) - "
                               "übersprungen, die Verbindung bleibt bestehen."
-                              % (message.msg.pdid, type(e).__name__, e))
+                              % (pdid, type(e).__name__, e))
 
     def _handle_alarm_notification(self, message):
         """Wertet eine Stoerungsmeldung aus und uebersetzt die Fehlerbits in Klartext."""

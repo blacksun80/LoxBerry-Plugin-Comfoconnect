@@ -1,3 +1,39 @@
+# Version 0.4.2
+
+Änderungen gegenüber Version 0.4.1.
+
+## Behobene Fehler
+
+**Sensorwerte blieben nach dem Start auf 0 stehen.** Direkt nach dem Anmelden
+eines Sensors schickt die ComfoConnect LAN C zunächst eine 0 und den echten Wert
+erst 0,2 bis 0,4 Sekunden später. Die 0 wurde veröffentlicht, der echte Wert fiel
+in die Mindestpause und ging verloren. Träge Werte wie Filterrestlaufzeit,
+Feuchte, Lüfteransteuerung oder Energiezähler standen dadurch in Loxone stunden-
+lang auf 0. Diese erste 0 wird jetzt zurückgehalten und der echte Wert sofort
+gesendet. Folgt ausnahmsweise kein Wert nach, geht die 0 nach einer Sekunde doch
+raus. *(GitHub-Issue #27)*
+
+**Werte aus der Mindestpause gingen verloren.** Änderte sich ein Wert während der
+Mindestpause, wurde er verworfen. Blieb er danach stehen, stand in MQTT dauerhaft
+der vorletzte Wert, im Fall aus Issue #27 etwa neun Minuten lang eine falsche
+Zulufttemperatur. Der neueste Stand wird jetzt nach Ablauf der Pause nachgereicht.
+*(Pull Request #28 von kwevers)*
+
+**Nach einem Neustart des MQTT Gateways fehlten Sensorwerte.** „Gateway neu
+starten“ startet in LoxBerry auch den Broker neu. Lief das Plugin dabei weiter,
+kannte das Gateway danach nur noch die Werte, die sich gerade änderten. Gemessen
+waren es 9 von 67, Filtertage oder Energiezähler fehlten bis zu ihrer nächsten
+Änderung. Sensorwerte werden jetzt retained gesendet, und nach jeder
+Wiederverbindung mit dem Broker schickt das Plugin alle bekannten Werte noch
+einmal. In der Sensorliste abgewählte Sensoren werden beim Start im Broker
+gelöscht.
+
+**Weniger überflüssige Nachrichten.** Ein Wert, der schon so in MQTT steht, wird
+nicht noch einmal gesendet, etwa wenn eine Temperatur während der Pause kurz
+hin- und herpendelt.
+
+---
+
 # Version 0.4.1
 
 Änderungen gegenüber Version 0.4.
