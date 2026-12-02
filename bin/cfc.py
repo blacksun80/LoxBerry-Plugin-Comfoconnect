@@ -26,6 +26,15 @@ import logging
 # Mit einem Dictionary gibt es diese stille Obergrenze nicht mehr.
 interval = {}
 
+# In die PUSH-Mindestpause gefallene Werte (pdid -> letzter Wert), von
+# nachreichen_loop() nach Ablauf der Pause gesendet. Nicht verwerfen: Nach der
+# Anmeldung folgt der echte Wert Sekundenbruchteile auf eine Platzhalter-0.
+ausstehend = {}
+
+# Schuetzt interval und ausstehend: callback_sensor() laeuft im Nachrichten-Thread,
+# nachreichen_loop() in einem eigenen.
+sende_lock = threading.Lock()
+
 # Anzahl der Sensoren, die auf DIESER Anlage ueberhaupt registriert werden sollen.
 # Nicht einfach len(sensor_data): Sensoren fuer nicht angeschlossenes Zubehoer (siehe
 # 'ONLY_WITH_PRODUCT' in mqtt_data.py) werden gar nicht erst versucht und duerfen in
@@ -1103,9 +1112,9 @@ def on_log(client, userdata, level, buf):
     _LOGGER.debug("Paho: " + buf)
 
 def callback_sensor(var, value):
-    # Jeder eintreffende Wert wird sofort veroeffentlicht, auch waehrend der
-    # Anmeldung. Ein Sensor sendet erst, nachdem die Anlage sein Abonnement
-    # bestaetigt hat - der Wert ist also gueltig.
+    # Jeder eintreffende Wert wird veroeffentlicht, auch waehrend der Anmeldung -
+    # bei Sensoren mit PUSH hoechstens einmal je Pause, der letzte Wert wird
+    # nachgereicht. Der erste Wert nach der Anmeldung kann eine Platzhalter-0 sein.
     if (var == 81 or var == 82 or var == 86 or var == 87):
         value=int(to_little(value), base=16)
         if value == 4294967295:
@@ -1120,19 +1129,16 @@ def callback_sensor(var, value):
     # Wert in der Tabelle, obwohl laengst frische Daten da sind.
     letzte_werte[var] = (value, time.time())
 
-    # Senden an den MQTT Broker nur bei Änderungen und nach Ablauf der PUSH Zeit, parametriert in mqtt_data.py
+    # Senden an den MQTT Broker hoechstens einmal je PUSH Zeit, parametriert in mqtt_data.py.
     if 'PUSH' in sensor_data[var]:
-        # .get() mit Vorgabewert: beim allerersten Wert eines Sensors gibt es noch
-        # keinen Eintrag, und 0 bedeutet "darf sofort gesendet werden".
-        if (time.time() > interval.get(var, 0)):
-            (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0)
-            interval[var] = time.time() + sensor_data[var]['PUSH']
-            
-            if (rc == 0):
-                _LOGGER.info("Erfolgreich published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value) + ", PUSH: " + str(sensor_data[var]['PUSH']) + " sek.")
-                _LOGGER.debug("to MQTT %s = %s" % (mqtt_topic + sensor_data[var]['NAME'], value))
+        with sende_lock:
+            # .get() mit Vorgabewert: beim allerersten Wert eines Sensors gibt es noch
+            # keinen Eintrag, und 0 bedeutet "darf sofort gesendet werden".
+            if (time.time() > interval.get(var, 0)):
+                ausstehend.pop(var, None)
+                push_senden(var, value)
             else:
-                _LOGGER.error("Fehler published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value) + ", PUSH: " + str(sensor_data[var]['PUSH']) + " sek.")
+                ausstehend[var] = value
     else:
         (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0)
         
@@ -1142,6 +1148,35 @@ def callback_sensor(var, value):
         else:
             _LOGGER.error("Fehler published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value))
     
+
+def push_senden(var, value, nachgereicht=False):
+    """Sendet einen Sensorwert mit PUSH-Mindestpause und startet die Pause neu.
+
+    Nur unter sende_lock aufrufen.
+    """
+    (rc, mid) = client.publish(mqtt_topic + sensor_data[var]['NAME'], value, qos=0)
+    interval[var] = time.time() + sensor_data[var]['PUSH']
+    zusatz = ", nachgereicht" if nachgereicht else ""
+
+    if (rc == 0):
+        _LOGGER.info("Erfolgreich published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value) + ", PUSH: " + str(sensor_data[var]['PUSH']) + " sek." + zusatz)
+        _LOGGER.debug("to MQTT %s = %s" % (mqtt_topic + sensor_data[var]['NAME'], value))
+    else:
+        _LOGGER.error("Fehler published, RC=" + str(rc) + " Sensorname: " + sensor_data[var]['NAME'] + ", " + "Variable " + str(var) + ", Wert: " + str(value) + ", PUSH: " + str(sensor_data[var]['PUSH']) + " sek." + zusatz)
+
+
+def nachreichen_loop():
+    """Sendet gemerkte Werte, sobald ihre PUSH-Mindestpause abgelaufen ist."""
+    while True:
+        try:
+            jetzt = time.time()
+            with sende_lock:
+                for var in [v for v in ausstehend if jetzt > interval.get(v, 0)]:
+                    push_senden(var, ausstehend.pop(var), nachgereicht=True)
+        except Exception as e:
+            _LOGGER.error("Nachreichen von Sensorwerten fehlgeschlagen: " + fehlertext(e))
+        time.sleep(0.5)
+
 
 def write_status_loop():
     """Schreibt sekuendlich die Statusdatei fuer die Weboberflaeche.
@@ -1569,6 +1604,9 @@ def main():
 
     # Abwesenheits-Zustand zyklisch abholen (eigener Thread, siehe poll_away_loop).
     threading.Thread(target=poll_away_loop, daemon=True).start()
+
+    # In die PUSH-Pause gefallene Sensorwerte nachreichen (siehe ausstehend).
+    threading.Thread(target=nachreichen_loop, daemon=True).start()
 
     # Connect to the broker. Deliberately done BEFORE the bridge/sensor registration
     # below, not after: the MQTT connection itself has nothing to do with whether the
